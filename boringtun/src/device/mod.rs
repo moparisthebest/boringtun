@@ -2,18 +2,15 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 pub mod allowed_ips;
-pub mod api;
+pub mod bt_config;
 mod dev_lock;
-pub mod drop_privileges;
-#[cfg(test)]
-mod integration_tests;
 pub mod peer;
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 #[path = "kqueue.rs"]
 pub mod poll;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "epoll.rs"]
 pub mod poll;
 
@@ -21,15 +18,16 @@ pub mod poll;
 #[path = "tun_darwin.rs"]
 pub mod tun;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "tun_linux.rs"]
 pub mod tun;
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::io::{self, Write as _};
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -41,6 +39,7 @@ use crate::noise::rate_limiter::RateLimiter;
 use crate::noise::{Packet, Tunn, TunnResult};
 use crate::x25519;
 use allowed_ips::AllowedIps;
+use bt_config::BtConfig;
 use parking_lot::Mutex;
 use peer::{AllowedIP, Peer};
 use poll::{EventPoll, EventRef, WaitResult};
@@ -49,6 +48,7 @@ use socket2::{Domain, Protocol, Type};
 use tun::TunSocket;
 
 use dev_lock::{Lock, LockReadGuard};
+use hex::encode as encode_hex;
 
 const HANDSHAKE_RATE_LIMIT: u64 = 100; // The number of handshakes per second we can tolerate before using cookies
 
@@ -80,15 +80,10 @@ pub enum Error {
     GetSockOpt(io::Error),
     #[error("{0}")]
     GetSockName(String),
-    #[cfg(target_os = "linux")]
     #[error("{0}")]
     Timer(io::Error),
     #[error("iface read: {0}")]
     IfaceRead(io::Error),
-    #[error("{0}")]
-    DropPrivileges(String),
-    #[error("API socket error: {0}")]
-    ApiSocket(io::Error),
 }
 
 // What the event loop should do after a handler returns
@@ -110,10 +105,9 @@ pub struct DeviceHandle {
 pub struct DeviceConfig {
     pub n_threads: usize,
     pub use_connected_socket: bool,
-    #[cfg(target_os = "linux")]
+    // Only meaningful on Linux where multi-queue TUN devices exist; on
+    // Android (and other platforms) the TUN is always single-queue.
     pub use_multi_queue: bool,
-    #[cfg(target_os = "linux")]
-    pub uapi_fd: i32,
 }
 
 impl Default for DeviceConfig {
@@ -121,10 +115,7 @@ impl Default for DeviceConfig {
         DeviceConfig {
             n_threads: 4,
             use_connected_socket: true,
-            #[cfg(target_os = "linux")]
-            use_multi_queue: true,
-            #[cfg(target_os = "linux")]
-            uapi_fd: -1,
+            use_multi_queue: false,
         }
     }
 }
@@ -150,14 +141,9 @@ pub struct Device {
 
     config: DeviceConfig,
 
-    cleanup_paths: Vec<String>,
-
     mtu: AtomicUsize,
 
     rate_limiter: Option<Arc<RateLimiter>>,
-
-    #[cfg(target_os = "linux")]
-    uapi_fd: i32,
 }
 
 struct ThreadData {
@@ -167,10 +153,35 @@ struct ThreadData {
 }
 
 impl DeviceHandle {
-    pub fn new(name: &str, config: DeviceConfig) -> Result<DeviceHandle, Error> {
+    /// Create a new device on the given TUN device.
+    ///
+    /// If the `name` is a number, it is interpreted as the file descriptor of
+    /// an already-opened TUN device (as provided by Android's VpnService),
+    /// which is then owned and closed when this handle is dropped.
+    pub fn new(name: &str, config: DeviceConfig, bt: &BtConfig) -> Result<DeviceHandle, Error> {
         let n_threads = config.n_threads;
         let mut wg_interface = Device::new(name, config)?;
-        wg_interface.open_listen_socket(0)?; // Start listening on a random port
+        wg_interface.open_listen_socket(bt.listen_port.unwrap_or(0))?; // Start listening
+
+        // Apply the interface and peer configuration before the event loop
+        // threads start, so no locking is needed.
+        if let Some(key) = bt.private_key {
+            wg_interface.set_key(x25519::StaticSecret::from(key));
+        }
+        if bt.replace_peers {
+            wg_interface.clear_peers();
+        }
+        for peer in &bt.peers {
+            wg_interface.update_peer(
+                x25519::PublicKey::from(peer.public_key),
+                false,
+                false,
+                peer.endpoint,
+                peer.allowed_ips.as_slice(),
+                peer.persistent_keepalive_interval,
+                peer.preshared_key,
+            );
+        }
 
         let interface_lock = Arc::new(Lock::new(wg_interface));
 
@@ -195,11 +206,57 @@ impl DeviceHandle {
         }
     }
 
-    pub fn clean(&mut self) {
-        for path in &self.device.read().cleanup_paths {
-            // attempt to remove any file we created in the work dir
-            let _ = std::fs::remove_file(path);
+    /// Get the file descriptors of the two unconnected UDP listener sockets,
+    /// for IPv4 and IPv6 respectively.
+    pub fn udp_socket_fds(&self) -> (Option<RawFd>, Option<RawFd>) {
+        let d = self.device.read();
+        (
+            d.udp4.as_ref().map(|s| s.as_raw_fd()),
+            d.udp6.as_ref().map(|s| s.as_raw_fd()),
+        )
+    }
+
+    /// Serialize the current configuration of the device, including per-peer
+    /// statistics, in the same format the userspace uapi "get" command uses.
+    pub fn get_config_string(&self) -> String {
+        let d = self.device.read();
+        let mut out = String::new();
+
+        if d.listen_port != 0 {
+            writeln!(out, "listen_port={}", d.listen_port).unwrap();
         }
+
+        for (k, p) in d.peers.iter() {
+            let p = p.lock();
+            writeln!(out, "public_key={}", encode_hex(k.as_bytes())).unwrap();
+
+            if let Some(ref key) = p.preshared_key() {
+                writeln!(out, "preshared_key={}", encode_hex(key)).unwrap();
+            }
+
+            if let Some(keepalive) = p.persistent_keepalive() {
+                writeln!(out, "persistent_keepalive_interval={}", keepalive).unwrap();
+            }
+
+            if let Some(ref addr) = p.endpoint().addr {
+                writeln!(out, "endpoint={}", addr).unwrap();
+            }
+
+            for (ip, cidr) in p.allowed_ips() {
+                writeln!(out, "allowed_ip={}/{}", ip, cidr).unwrap();
+            }
+
+            if let Some(time) = p.time_since_last_handshake() {
+                writeln!(out, "last_handshake_time_sec={}", time.as_secs()).unwrap();
+                writeln!(out, "last_handshake_time_nsec={}", time.subsec_nanos()).unwrap();
+            }
+
+            let (_, tx_bytes, rx_bytes, ..) = p.tunnel.stats();
+
+            writeln!(out, "rx_bytes={}", rx_bytes).unwrap();
+            writeln!(out, "tx_bytes={}", tx_bytes).unwrap();
+        }
+        out
     }
 
     fn event_loop(_i: usize, device: &Lock<Device>) {
@@ -211,7 +268,7 @@ impl DeviceHandle {
                 // For the first thread use the original iface
                 Arc::clone(&device.read().iface)
             } else {
-                // For for the rest create a new iface queue
+                // For the rest create a new iface queue
                 let iface_local = Arc::new(
                     TunSocket::new(&device.read().iface.name().unwrap())
                         .unwrap()
@@ -235,11 +292,6 @@ impl DeviceHandle {
             iface: Arc::clone(&device.read().iface),
         };
 
-        #[cfg(not(target_os = "linux"))]
-        let uapi_fd = -1;
-        #[cfg(target_os = "linux")]
-        let uapi_fd = device.read().uapi_fd;
-
         loop {
             // The event loop keeps a read lock on the device, because we assume write access is rarely needed
             let mut device_lock = device.read();
@@ -259,10 +311,6 @@ impl DeviceHandle {
                         }
                     }
                     WaitResult::EoF(handler) => {
-                        if uapi_fd >= 0 && uapi_fd == handler.fd() {
-                            device_lock.trigger_exit();
-                            return;
-                        }
                         handler.cancel();
                     }
                     WaitResult::Error(e) => tracing::error!(message = "Poll error", error = ?e),
@@ -275,7 +323,7 @@ impl DeviceHandle {
 impl Drop for DeviceHandle {
     fn drop(&mut self) {
         self.device.read().trigger_exit();
-        self.clean();
+        self.wait();
     }
 }
 
@@ -357,11 +405,6 @@ impl Device {
         let iface = Arc::new(TunSocket::new(name)?.set_non_blocking()?);
         let mtu = iface.mtu()?;
 
-        #[cfg(not(target_os = "linux"))]
-        let uapi_fd = -1;
-        #[cfg(target_os = "linux")]
-        let uapi_fd = config.uapi_fd;
-
         let mut device = Device {
             queue: Arc::new(poll),
             iface,
@@ -377,32 +420,13 @@ impl Device {
             peers_by_ip: AllowedIps::new(),
             udp4: Default::default(),
             udp6: Default::default(),
-            cleanup_paths: Default::default(),
             mtu: AtomicUsize::new(mtu),
             rate_limiter: None,
-            #[cfg(target_os = "linux")]
-            uapi_fd,
         };
 
-        if uapi_fd >= 0 {
-            device.register_api_fd(uapi_fd)?;
-        } else {
-            device.register_api_handler()?;
-        }
         device.register_iface_handler(Arc::clone(&device.iface))?;
         device.register_notifiers()?;
         device.register_timers()?;
-
-        #[cfg(target_os = "macos")]
-        {
-            // Only for macOS write the actual socket name into WG_TUN_NAME_FILE
-            if let Ok(name_file) = std::env::var("WG_TUN_NAME_FILE") {
-                if name == "utun" {
-                    std::fs::write(&name_file, device.iface.name().unwrap().as_bytes()).unwrap();
-                    device.cleanup_paths.push(name_file);
-                }
-            }
-        }
 
         Ok(device)
     }
@@ -475,29 +499,6 @@ impl Device {
         self.rate_limiter = Some(rate_limiter);
     }
 
-    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
-    fn set_fwmark(&mut self, mark: u32) -> Result<(), Error> {
-        self.fwmark = Some(mark);
-
-        // First set fwmark on listeners
-        if let Some(ref sock) = self.udp4 {
-            sock.set_mark(mark)?;
-        }
-
-        if let Some(ref sock) = self.udp6 {
-            sock.set_mark(mark)?;
-        }
-
-        // Then on all currently connected sockets
-        for peer in self.peers.values() {
-            if let Some(ref sock) = peer.lock().endpoint().conn {
-                sock.set_mark(mark)?
-            }
-        }
-
-        Ok(())
-    }
-
     fn clear_peers(&mut self) {
         self.peers.clear();
         self.peers_by_idx.clear();
@@ -566,7 +567,7 @@ impl Device {
                             };
                         }
                         _ => panic!("Unexpected result from update_timers"),
-                    };
+                    }
                 }
                 Action::Continue
             }),
@@ -825,7 +826,7 @@ impl Device {
                             }
                         }
                         _ => panic!("Unexpected result from encapsulate"),
-                    };
+                    }
                 }
                 Action::Continue
             }),
@@ -838,9 +839,9 @@ impl Device {
 /// distribute peer indexes across the 24-bit address space reserved for peer
 /// identification.
 /// The purpose is to obscure the total number of peers using the system and to
-/// ensure it requires a non-trivial amount of processing power and/or samples
-/// to guess other peers' indices. Anything more ambitious than this is wasted
-/// with only 24 bits of space.
+/// ensure it requires a non-trivial amount of computation and/or samples to
+/// guess other peers' indices. Anything more ambitious is wasted since it's
+/// only 24 bits of space.
 struct IndexLfsr {
     initial: u32,
     lfsr: u32,
@@ -863,7 +864,7 @@ impl IndexLfsr {
     /// Generate the next value in the pseudorandom sequence
     fn next(&mut self) -> u32 {
         // 24-bit polynomial for randomness. This is arbitrarily chosen to
-        // inject bitflips into the value.
+        // inject bitflips into the state.
         const LFSR_POLY: u32 = 0xd80000; // 24-bit polynomial
         let value = self.lfsr - 1; // lfsr will never have value of 0
         self.lfsr = (self.lfsr >> 1) ^ ((0u32.wrapping_sub(self.lfsr & 1u32)) & LFSR_POLY);
