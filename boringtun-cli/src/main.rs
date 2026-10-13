@@ -1,6 +1,7 @@
 // Copyright (c) 2019 Cloudflare, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
 
+use boringtun::device::bt_config::BtConfig;
 use boringtun::device::drop_privileges::drop_privileges;
 use boringtun::device::{DeviceConfig, DeviceHandle};
 use clap::builder::PossibleValuesParser;
@@ -55,11 +56,6 @@ fn main() {
                 ]))
                 .help("Log verbosity")
                 .default_value("error"),
-            Arg::new("uapi-fd")
-                .long("uapi-fd")
-                .env("WG_UAPI_FD")
-                .help("File descriptor for the user API")
-                .default_value("-1"),
             Arg::new("tun-fd")
                 .long("tun-fd")
                 .env("WG_TUN_FD")
@@ -80,7 +76,6 @@ fn main() {
                 .long("disable-connected-udp")
                 .action(ArgAction::SetTrue)
                 .help("Disable connected UDP sockets to each peer"),
-            #[cfg(target_os = "linux")]
             Arg::new("disable-multi-queue")
                 .long("disable-multi-queue")
                 .action(ArgAction::SetTrue)
@@ -89,12 +84,6 @@ fn main() {
         .get_matches();
 
     let background = !matches.get_flag("foreground");
-    #[cfg(target_os = "linux")]
-    let uapi_fd: i32 = matches
-        .get_one::<String>("uapi-fd")
-        .unwrap()
-        .parse()
-        .expect("Invalid uapi-fd value");
     let tun_fd: isize = matches
         .get_one::<String>("tun-fd")
         .unwrap()
@@ -168,14 +157,13 @@ fn main() {
 
     let config = DeviceConfig {
         n_threads,
-        #[cfg(target_os = "linux")]
-        uapi_fd,
         use_connected_socket: !matches.get_flag("disable-connected-udp"),
-        #[cfg(target_os = "linux")]
         use_multi_queue: !matches.get_flag("disable-multi-queue"),
     };
 
-    let mut device_handle: DeviceHandle = match DeviceHandle::new(tun_name, config) {
+    // The device is configured through the uapi unix socket, so no
+    // interface or peer configuration is applied here.
+    let mut device_handle: DeviceHandle = match DeviceHandle::new(tun_name, config, &BtConfig::new()) {
         Ok(d) => d,
         Err(e) => {
             // Notify parent that tunnel initialization failed

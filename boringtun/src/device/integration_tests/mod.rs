@@ -5,6 +5,7 @@
 // Those tests require docker and sudo privileges to run
 #[cfg(all(test, not(target_os = "macos")))]
 mod tests {
+    use crate::device::bt_config::BtConfig;
     use crate::device::{DeviceConfig, DeviceHandle};
     use crate::x25519::{PublicKey, StaticSecret};
     use base64::encode as base64encode;
@@ -262,10 +263,7 @@ mod tests {
                 DeviceConfig {
                     n_threads: 2,
                     use_connected_socket: true,
-                    #[cfg(target_os = "linux")]
                     use_multi_queue: true,
-                    #[cfg(target_os = "linux")]
-                    uapi_fd: -1,
                 },
             )
         }
@@ -274,7 +272,7 @@ mod tests {
         fn init_with_config(addr_v4: IpAddr, addr_v6: IpAddr, config: DeviceConfig) -> WGHandle {
             // Generate a new name, utun100+ should work on macOS and Linux
             let name = format!("utun{}", NEXT_IFACE_IDX.fetch_add(1, Ordering::Relaxed));
-            let _device = DeviceHandle::new(&name, config).unwrap();
+            let _device = DeviceHandle::new(&name, config, &BtConfig::new()).unwrap();
             WGHandle {
                 _device,
                 name,
@@ -554,10 +552,7 @@ mod tests {
             DeviceConfig {
                 n_threads: 2,
                 use_connected_socket: false,
-                #[cfg(target_os = "linux")]
                 use_multi_queue: true,
-                #[cfg(target_os = "linux")]
-                uapi_fd: -1,
             },
         );
 
@@ -712,10 +707,7 @@ mod tests {
             DeviceConfig {
                 n_threads: 2,
                 use_connected_socket: false,
-                #[cfg(target_os = "linux")]
                 use_multi_queue: true,
-                #[cfg(target_os = "linux")]
-                uapi_fd: -1,
             },
         );
 
