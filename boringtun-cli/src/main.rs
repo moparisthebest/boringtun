@@ -6,7 +6,7 @@ use boringtun::device::drop_privileges::drop_privileges;
 use boringtun::device::{DeviceConfig, DeviceHandle};
 use clap::builder::PossibleValuesParser;
 use clap::{Arg, ArgAction, Command};
-use daemonize::Daemonize;
+use daemonize::{Daemonize, Outcome};
 use std::fs::File;
 use std::os::unix::net::UnixDatagram;
 use std::process::exit;
@@ -129,9 +129,11 @@ fn main() {
             .with_ansi(false)
             .init();
 
-        let daemonize = Daemonize::new()
+        match Daemonize::new()
             .working_directory("/tmp")
-            .exit_action(move || {
+            .execute()
+        {
+            Outcome::Parent(Ok(_)) => {
                 let mut b = [0u8; 1];
                 if sock2.recv(&mut b).is_ok() && b[0] == 1 {
                     println!("BoringTun started successfully");
@@ -139,11 +141,13 @@ fn main() {
                     eprintln!("BoringTun failed to start");
                     exit(1);
                 };
-            });
-
-        match daemonize.start() {
-            Ok(_) => tracing::info!("BoringTun started successfully"),
-            Err(e) => {
+            }
+            Outcome::Parent(Err(e)) => {
+                eprintln!("Daemonize error: {}", e);
+                exit(1);
+            }
+            Outcome::Child(Ok(_)) => tracing::info!("BoringTun started successfully"),
+            Outcome::Child(Err(e)) => {
                 tracing::error!(error = ?e);
                 exit(1);
             }

@@ -47,7 +47,6 @@ use bt_config::BtConfig;
 use parking_lot::Mutex;
 use peer::{AllowedIP, Peer};
 use poll::{EventPoll, EventRef, WaitResult};
-use rand_core::{OsRng, RngCore};
 use socket2::{Domain, Protocol, Type};
 use tun::TunSocket;
 
@@ -909,7 +908,7 @@ impl IndexLfsr {
     fn random_index() -> u32 {
         const LFSR_MAX: u32 = 0xffffff; // 24-bit seed
         loop {
-            let i = OsRng.next_u32() & LFSR_MAX;
+            let i = getrandom::u32().expect("getrandom failure") & LFSR_MAX;
             if i > 0 {
                 // LFSR seed must be non-zero
                 return i;
